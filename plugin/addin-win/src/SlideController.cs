@@ -19,6 +19,15 @@ namespace Prena.Addin
         public Rectangle StageRect;
     }
 
+    internal sealed class SelectedWidgetInfo
+    {
+        public string ShapeId;
+        public string ShapeName;
+        public int SlideIndex;
+        public string Title;
+        public string Html;
+    }
+
     internal sealed class SlideController : IDisposable
     {
         private readonly dynamic _app;
@@ -27,6 +36,7 @@ namespace Prena.Addin
         private readonly Dictionary<string, PortalOverlayForm> _overlays = new Dictionary<string, PortalOverlayForm>();
         private readonly Control _uiInvoker;
         private long _tick;
+        private string _lastSyncedPresKey;
 
         public bool Enabled { get; set; }
         public bool KeepState { get; set; }
@@ -153,6 +163,8 @@ namespace Prena.Addin
                     slideH = Convert.ToDouble(pres.PageSetup.SlideHeight);
                     string p = Convert.ToString(pres.Path);
                     if (!string.IsNullOrEmpty(p)) presDir = p;
+                    _server.SetActivePresentationDir(presDir);
+                    SyncEmbeddedModelsFromPresentation(pres);
                 }
                 catch { }
 
@@ -443,9 +455,156 @@ namespace Prena.Addin
             return fallback;
         }
 
+        private const long MaxEmbeddedGlbBytes = 2621440; // 2.5 MB single-PPTX embed threshold
+
+        private void SyncEmbeddedModelsFromPresentation(dynamic pres)
+        {
+            if (pres == null) return;
+            try
+            {
+                string key = "";
+                try { key = Convert.ToString(pres.FullName); } catch { }
+                if (!string.IsNullOrEmpty(key) && key == _lastSyncedPresKey) return;
+
+                dynamic parts = pres.CustomXMLParts;
+                int count = (int)parts.Count;
+                for (int i = 1; i <= count; i++)
+                {
+                    try
+                    {
+                        dynamic part = parts.Item(i);
+                        string xml = Convert.ToString(part.XML) ?? "";
+                        if (!xml.Contains("PrenaModel")) continue;
+                        string id = ExtractXmlAttr(xml, "id");
+                        string b64 = ExtractXmlInnerText(xml, "PrenaModel");
+                        if (!string.IsNullOrEmpty(id) && !string.IsNullOrEmpty(b64))
+                        {
+                            byte[] bytes = Convert.FromBase64String(b64.Trim());
+                            _server.RegisterEmbeddedModel(id, bytes);
+                        }
+                    }
+                    catch { }
+                }
+                if (!string.IsNullOrEmpty(key)) _lastSyncedPresKey = key;
+            }
+            catch { }
+        }
+
+        private static string ExtractXmlAttr(string xml, string attrName)
+        {
+            string token = attrName + "=\"";
+            int s = xml.IndexOf(token, StringComparison.OrdinalIgnoreCase);
+            if (s < 0) return null;
+            s += token.Length;
+            int e = xml.IndexOf('"', s);
+            return e > s ? xml.Substring(s, e - s) : null;
+        }
+
+        private static string ExtractXmlInnerText(string xml, string tagName)
+        {
+            int open = xml.IndexOf("<" + tagName, StringComparison.OrdinalIgnoreCase);
+            if (open < 0) return null;
+            int gt = xml.IndexOf('>', open);
+            if (gt < 0) return null;
+            int close = xml.IndexOf("</" + tagName + ">", gt + 1, StringComparison.OrdinalIgnoreCase);
+            if (close < 0) return null;
+            return xml.Substring(gt + 1, close - gt - 1);
+        }
+
+        private static string ExtractModelIdFromHtml(string html)
+        {
+            if (string.IsNullOrEmpty(html)) return null;
+            int pos = html.IndexOf("prena:model=", StringComparison.OrdinalIgnoreCase);
+            if (pos >= 0)
+            {
+                int start = pos + "prena:model=".Length;
+                int end = html.IndexOf("-->", start, StringComparison.Ordinal);
+                if (end > start)
+                {
+                    string id = html.Substring(start, end - start).Trim();
+                    if (id.Length > 0) return Path.GetFileName(id);
+                }
+            }
+            int mPos = html.IndexOf("local://model/", StringComparison.OrdinalIgnoreCase);
+            if (mPos >= 0)
+            {
+                int start = mPos + "local://model/".Length;
+                int end = start;
+                while (end < html.Length && html[end] != '"' && html[end] != '\'' && !char.IsWhiteSpace(html[end])) end++;
+                if (end > start) return Path.GetFileName(html.Substring(start, end - start));
+            }
+            return null;
+        }
+
+        private void PersistModelAsset(dynamic pres, string modelId, string sourcePath, string html)
+        {
+            string id = !string.IsNullOrEmpty(modelId) ? Path.GetFileName(modelId) : ExtractModelIdFromHtml(html);
+            if (string.IsNullOrEmpty(id)) return;
+
+            byte[] bytes = null;
+            if (!string.IsNullOrEmpty(sourcePath) && File.Exists(sourcePath))
+            {
+                try { bytes = File.ReadAllBytes(sourcePath); } catch { }
+            }
+            if (bytes == null)
+            {
+                bytes = _server.ResolveModelBytes(id);
+            }
+            if (bytes == null || bytes.Length == 0) return;
+
+            try
+            {
+                string cachePath = Path.Combine(LocalServer.GetLocalModelsCacheDir(), id);
+                if (!File.Exists(cachePath)) File.WriteAllBytes(cachePath, bytes);
+            }
+            catch { }
+
+            try
+            {
+                string presDir = Convert.ToString(pres.Path);
+                if (!string.IsNullOrEmpty(presDir))
+                {
+                    _server.SetActivePresentationDir(presDir);
+                    string sidecarDir = Path.Combine(presDir, "prena_models");
+                    Directory.CreateDirectory(sidecarDir);
+                    File.WriteAllBytes(Path.Combine(sidecarDir, id), bytes);
+                }
+            }
+            catch { }
+
+            _server.RegisterEmbeddedModel(id, bytes);
+            if (bytes.Length <= MaxEmbeddedGlbBytes)
+            {
+                try
+                {
+                    dynamic parts = pres.CustomXMLParts;
+                    int count = (int)parts.Count;
+                    for (int i = count; i >= 1; i--)
+                    {
+                        try
+                        {
+                            dynamic part = parts.Item(i);
+                            string xml = Convert.ToString(part.XML) ?? "";
+                            if (xml.Contains("PrenaModel") && string.Equals(ExtractXmlAttr(xml, "id"), id, StringComparison.OrdinalIgnoreCase))
+                            {
+                                part.Delete();
+                            }
+                        }
+                        catch { }
+                    }
+                    string b64 = Convert.ToBase64String(bytes);
+                    string modelXml = "<PrenaModel xmlns=\"urn:prena:model\" id=\"" + id + "\">" + b64 + "</PrenaModel>";
+                    parts.Add(modelXml);
+                    _lastSyncedPresKey = null;
+                }
+                catch { }
+            }
+        }
+
         public void InsertWidgetToActiveSlide(InsertDialogResultData data)
         {
             dynamic pres = _app.ActivePresentation;
+            PersistModelAsset(pres, data.ModelId, data.ModelSourcePath, data.Html);
             dynamic slide = null;
 
             try
@@ -540,6 +699,188 @@ namespace Prena.Addin
             }
         }
 
+        public SelectedWidgetInfo TryReadSelectedWidget()
+        {
+            try
+            {
+                dynamic pres = _app.ActivePresentation;
+                string presDir = null;
+                try
+                {
+                    string p = Convert.ToString(pres.Path);
+                    if (!string.IsNullOrEmpty(p)) presDir = p;
+                    _server.SetActivePresentationDir(presDir);
+                    SyncEmbeddedModelsFromPresentation(pres);
+                }
+                catch { }
+
+                dynamic activeWin = _app.ActiveWindow;
+                dynamic sel = activeWin.Selection;
+                int selType = 0;
+                try { selType = Convert.ToInt32(sel.Type); } catch { }
+                // ppSelectionShapes = 2
+                if (selType != 2) return null;
+
+                dynamic shapeRange = sel.ShapeRange;
+                if ((int)shapeRange.Count < 1) return null;
+
+                dynamic shape = shapeRange.Item(1);
+                string html = ReadShapeHtml(shape, presDir);
+                if (string.IsNullOrEmpty(html)) return null;
+
+                int slideIndex = 1;
+                try { slideIndex = Convert.ToInt32(activeWin.View.Slide.SlideIndex); } catch { }
+                string shapeId = "";
+                try { shapeId = Convert.ToString(shape.Id); } catch { }
+                string shapeName = "轻呈封面图";
+                try { shapeName = Convert.ToString(shape.Name); } catch { }
+
+                return new SelectedWidgetInfo
+                {
+                    ShapeId = shapeId,
+                    ShapeName = shapeName,
+                    SlideIndex = slideIndex,
+                    Title = ExtractTitle(html, shapeName),
+                    Html = html
+                };
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        public string BuildEditTargetJson(SelectedWidgetInfo info)
+        {
+            if (info == null) return "{\"widget\":null}";
+            var ser = new System.Web.Script.Serialization.JavaScriptSerializer { MaxJsonLength = 32 * 1024 * 1024 };
+            return ser.Serialize(new
+            {
+                widget = new
+                {
+                    shapeId = info.ShapeId,
+                    shapeName = info.ShapeName,
+                    slideIndex = info.SlideIndex,
+                    title = info.Title,
+                    html = info.Html
+                }
+            });
+        }
+
+        public void UpdateSelectedWidgetInPlace(InsertDialogResultData data)
+        {
+            dynamic pres = _app.ActivePresentation;
+            PersistModelAsset(pres, data.ModelId, data.ModelSourcePath, data.Html);
+            dynamic slide = null;
+
+            if (data.TargetSlideIndex > 0)
+            {
+                try { slide = pres.Slides.Item(data.TargetSlideIndex); } catch { }
+            }
+            if (slide == null)
+            {
+                try { slide = _app.ActiveWindow.View.Slide; } catch { }
+            }
+            if (slide == null)
+            {
+                throw new InvalidOperationException("未能定位目标幻灯片，请先选中对应页面。");
+            }
+
+            dynamic shapes = slide.Shapes;
+            dynamic targetShape = null;
+            int count = (int)shapes.Count;
+            for (int i = 1; i <= count; i++)
+            {
+                dynamic s = shapes.Item(i);
+                string sid = "";
+                string sname = "";
+                try { sid = Convert.ToString(s.Id); } catch { }
+                try { sname = Convert.ToString(s.Name); } catch { }
+                if (!string.IsNullOrEmpty(data.TargetShapeId) && sid == data.TargetShapeId)
+                {
+                    targetShape = s;
+                    break;
+                }
+                if (!string.IsNullOrEmpty(data.TargetShapeName) && sname == data.TargetShapeName)
+                {
+                    targetShape = s;
+                }
+            }
+
+            if (targetShape == null)
+            {
+                try
+                {
+                    dynamic sel = _app.ActiveWindow.Selection;
+                    if (Convert.ToInt32(sel.Type) == 2 && (int)sel.ShapeRange.Count >= 1)
+                    {
+                        targetShape = sel.ShapeRange.Item(1);
+                    }
+                }
+                catch { }
+            }
+
+            if (targetShape == null)
+            {
+                throw new InvalidOperationException("未在当前页面找到要更新的轻呈图形（可能已被删除）。");
+            }
+
+            string taggedHtml = data.Html.Contains("prena:title=")
+                ? data.Html
+                : string.Format("<!--prena:title={0}-->\n{1}", data.Title, data.Html);
+
+            if (data.KeepExistingCover || string.IsNullOrEmpty(data.CoverImagePath) || !File.Exists(data.CoverImagePath))
+            {
+                targetShape.AlternativeText = taggedHtml;
+                try
+                {
+                    if ((int)targetShape.HasTextFrame == -1 && (int)targetShape.TextFrame.HasText == -1)
+                    {
+                        string curTxt = Convert.ToString(targetShape.TextFrame.TextRange.Text) ?? "";
+                        if (curTxt.Contains("轻呈 交互课件"))
+                        {
+                            targetShape.TextFrame.TextRange.Text = string.Format("轻呈 交互课件\r\n「{0}」\r\n\r\n按 F5 放映时自动激活交互画面", data.Title);
+                        }
+                    }
+                }
+                catch { }
+                return;
+            }
+
+            // Replace cover image at exact same Left/Top/Width/Height and ZOrderPosition
+            float left = Convert.ToSingle(targetShape.Left);
+            float top = Convert.ToSingle(targetShape.Top);
+            float width = Convert.ToSingle(targetShape.Width);
+            float height = Convert.ToSingle(targetShape.Height);
+            int oldZ = 0;
+            try { oldZ = Convert.ToInt32(targetShape.ZOrderPosition); } catch { }
+
+            dynamic newShape = shapes.AddPicture(data.CoverImagePath, 0, -1, left, top, width, height);
+            newShape.AlternativeText = taggedHtml;
+
+            if (data.DeleteTempImage)
+            {
+                try { File.Delete(data.CoverImagePath); } catch { }
+            }
+
+            if (oldZ > 0)
+            {
+                try
+                {
+                    int guard = 0;
+                    // msoSendBackward = 3
+                    while (Convert.ToInt32(newShape.ZOrderPosition) > oldZ && guard < 200)
+                    {
+                        newShape.ZOrder(3);
+                        guard++;
+                    }
+                }
+                catch { }
+            }
+
+            try { targetShape.Delete(); } catch { }
+        }
+
         public string ExportEmergencyWeb(out int exportedCount)
         {
             exportedCount = 0;
@@ -550,6 +891,8 @@ namespace Prena.Addin
             {
                 string p = Convert.ToString(pres.Path);
                 if (!string.IsNullOrEmpty(p)) presDir = p;
+                _server.SetActivePresentationDir(presDir);
+                SyncEmbeddedModelsFromPresentation(pres);
             }
             catch { }
 
@@ -560,7 +903,15 @@ namespace Prena.Addin
             string outDir = Path.Combine(baseOut, stem + "_应急网页版");
             string libsDir = Path.Combine(outDir, "libs");
             Directory.CreateDirectory(libsDir);
-            File.WriteAllText(Path.Combine(libsDir, "three.min.js"), LocalServer.GetEmbeddedThreeJs(), Encoding.UTF8);
+            for (int li = 0; li < LocalServer.OfflineLibNames.Length; li++)
+            {
+                string libName = LocalServer.OfflineLibNames[li];
+                byte[] libBytes = LocalServer.GetEmbeddedBytes(libName);
+                if (libBytes.Length > 0)
+                {
+                    File.WriteAllBytes(Path.Combine(libsDir, libName), libBytes);
+                }
+            }
 
             StringBuilder cards = new StringBuilder();
             dynamic slides = pres.Slides;
@@ -583,9 +934,28 @@ namespace Prena.Addin
                     string shapeName = "第" + s + "页互动" + localIdx;
                     try { shapeName = Convert.ToString(shape.Name); } catch { }
                     string title = ExtractTitle(rawHtml, shapeName);
-                    string finalHtml = rawHtml
-                        .Replace("local://three.min.js", "./libs/three.min.js")
-                        .Replace("/libs/three.min.js", "./libs/three.min.js");
+                    string finalHtml = LocalServer.RewriteOfflineLibUrls(rawHtml, true, "./libs/");
+
+                    string modelId = ExtractModelIdFromHtml(rawHtml);
+                    if (!string.IsNullOrEmpty(modelId))
+                    {
+                        byte[] modelBytes = _server.ResolveModelBytes(modelId);
+                        if (modelBytes != null && modelBytes.Length > 0)
+                        {
+                            if (modelBytes.Length <= 4194304 && finalHtml.Contains("MODEL_INLINE_B64 = \"\""))
+                            {
+                                string b64 = Convert.ToBase64String(modelBytes);
+                                finalHtml = finalHtml.Replace("MODEL_INLINE_B64 = \"\"", "MODEL_INLINE_B64 = \"" + b64 + "\"");
+                            }
+                            else
+                            {
+                                string modelsDir = Path.Combine(outDir, "models");
+                                Directory.CreateDirectory(modelsDir);
+                                File.WriteAllBytes(Path.Combine(modelsDir, modelId), modelBytes);
+                                finalHtml = finalHtml.Replace("/models/" + modelId, "./models/" + modelId);
+                            }
+                        }
+                    }
 
                     string fileName = string.Format("slide_{0:D2}_{1}.html", s, localIdx);
                     File.WriteAllText(Path.Combine(outDir, fileName), finalHtml, Encoding.UTF8);

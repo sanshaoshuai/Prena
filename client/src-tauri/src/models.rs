@@ -98,6 +98,7 @@ pub struct WidgetSummary {
 pub struct InsertHtmlRequest {
     pub title: String,
     pub html: String,
+    pub model_id: Option<String>,
     /// "alt_text" (clean placeholder box), "text_frame" (paste code directly), or "picture" (cover image + alt_text)
     pub storage_mode: String,
     /// Optional base64-encoded PNG/JPG cover image (with or without data:image/...;base64, prefix)
@@ -119,4 +120,27 @@ pub struct ExportResult {
     pub index_path: String,
     pub count: usize,
     pub presentation_name: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EditableWidget {
+    pub shape_id: String,
+    pub shape_name: String,
+    pub slide_index: i32,
+    pub title: String,
+    pub html: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateWidgetRequest {
+    pub target_shape_id: String,
+    pub target_shape_name: String,
+    pub target_slide_index: i32,
+    pub title: String,
+    pub html: String,
+    pub model_id: Option<String>,
+    pub keep_existing_cover: bool,
+    pub cover_image_base64: Option<String>,
 }

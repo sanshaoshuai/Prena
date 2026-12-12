@@ -4,10 +4,13 @@ mod models;
 mod overlay;
 mod ppt_bridge;
 
-use crate::local_server::{start_local_server, PortalHtmlEntry, PortalStore, ServerAction, THREE_JS_BUNDLE};
+use crate::local_server::{
+    cache_glb_model_bytes, decode_base64_str, start_local_server, PortalHtmlEntry, PortalStore,
+    ServerAction,
+};
 use crate::models::{
-    AppStatusPayload, ExportResult, InsertHtmlRequest, InsertHtmlResult, LogEntry,
-    PrenaConfig, SlideShowSnapshot,
+    AppStatusPayload, EditableWidget, ExportResult, InsertHtmlRequest, InsertHtmlResult, LogEntry,
+    PrenaConfig, SlideShowSnapshot, UpdateWidgetRequest,
 };
 use crate::overlay::OverlayManager;
 use std::collections::{HashMap, VecDeque};
@@ -128,6 +131,12 @@ fn update_config(
 }
 
 #[tauri::command]
+fn cache_glb_model(file_name: String, data_base64: String) -> Result<String, String> {
+    let bytes = decode_base64_str(&data_base64)?;
+    cache_glb_model_bytes(&file_name, &bytes)
+}
+
+#[tauri::command]
 fn insert_html_box(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -149,11 +158,37 @@ fn insert_html_box(
 }
 
 #[tauri::command]
+fn get_selected_widget() -> Result<Option<EditableWidget>, String> {
+    ppt_bridge::get_selected_widget()
+}
+
+#[tauri::command]
+fn update_selected_widget(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    req: UpdateWidgetRequest,
+) -> Result<InsertHtmlResult, String> {
+    let res = ppt_bridge::update_selected_widget(&req)?;
+    if let Ok(mut core) = state.core.lock() {
+        push_log(
+            &mut core.logs,
+            "success",
+            format!(
+                "已原地更新 {} 第 {} 页交互课件「{}」({})",
+                res.host_app, res.slide_index, req.title, res.shape_name
+            ),
+        );
+        emit_status(&app, state.port, &core);
+    }
+    Ok(res)
+}
+
+#[tauri::command]
 fn export_emergency_web(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<ExportResult, String> {
-    let res = ppt_bridge::export_all_html_widgets(THREE_JS_BUNDLE)?;
+    let res = ppt_bridge::export_all_html_widgets()?;
     if let Ok(mut core) = state.core.lock() {
         push_log(
             &mut core.logs,
@@ -251,15 +286,17 @@ fn open_preview_window(
     if let Some(existing) = app.get_webview_window("prena_preview") {
         let _ = existing.navigate(url);
         let _ = existing.set_title(&format!("预览 - {}", title));
+        apply_win32_window_icons(&existing);
         let _ = existing.show();
         let _ = existing.set_focus();
     } else {
-        WebviewWindowBuilder::new(&app, "prena_preview", WebviewUrl::External(url))
+        let preview_win = WebviewWindowBuilder::new(&app, "prena_preview", WebviewUrl::External(url))
             .title(format!("预览 - {}", title))
             .inner_size(840.0, 560.0)
             .center()
             .build()
             .map_err(|e| format!("打开预览窗口失败: {}", e))?;
+        apply_win32_window_icons(&preview_win);
     }
     Ok(())
 }
@@ -272,8 +309,73 @@ fn clear_logs(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> 
     Ok(())
 }
 
+#[cfg(windows)]
+fn apply_win32_window_icons(win: &tauri::WebviewWindow) {
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, WPARAM};
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetSystemMetrics, LoadImageW, SendMessageW, SetClassLongPtrW, GCLP_HICON, GCLP_HICONSM,
+        ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_SHARED, SM_CXICON, SM_CXSMICON, SM_CYICON,
+        SM_CYSMICON, WM_SETICON,
+    };
+
+    const APP_ICON_RES_ID: usize = 32512;
+
+    let Ok(raw_hwnd) = win.hwnd() else {
+        return;
+    };
+    let hwnd = HWND(raw_hwnd.0 as *mut std::ffi::c_void);
+
+    unsafe {
+        let Ok(hmodule) = GetModuleHandleW(PCWSTR::null()) else {
+            return;
+        };
+        let hinst: HINSTANCE = hmodule.into();
+        let res_id = PCWSTR(APP_ICON_RES_ID as *const u16);
+
+        let big_w = GetSystemMetrics(SM_CXICON).max(32);
+        let big_h = GetSystemMetrics(SM_CYICON).max(32);
+        let small_w = GetSystemMetrics(SM_CXSMICON).max(16);
+        let small_h = GetSystemMetrics(SM_CYSMICON).max(16);
+
+        if let Ok(big_handle) = LoadImageW(Some(hinst), res_id, IMAGE_ICON, big_w, big_h, LR_SHARED)
+        {
+            if !big_handle.is_invalid() {
+                let hicon_val = big_handle.0 as isize;
+                SendMessageW(
+                    hwnd,
+                    WM_SETICON,
+                    Some(WPARAM(ICON_BIG as usize)),
+                    Some(LPARAM(hicon_val)),
+                );
+                let _ = SetClassLongPtrW(hwnd, GCLP_HICON, hicon_val);
+            }
+        }
+
+        if let Ok(small_handle) =
+            LoadImageW(Some(hinst), res_id, IMAGE_ICON, small_w, small_h, LR_SHARED)
+        {
+            if !small_handle.is_invalid() {
+                let hicon_val = small_handle.0 as isize;
+                SendMessageW(
+                    hwnd,
+                    WM_SETICON,
+                    Some(WPARAM(ICON_SMALL as usize)),
+                    Some(LPARAM(hicon_val)),
+                );
+                let _ = SetClassLongPtrW(hwnd, GCLP_HICONSM, hicon_val);
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn apply_win32_window_icons(_win: &tauri::WebviewWindow) {}
+
 fn show_main_window(app: &AppHandle) {
     if let Some(win) = app.get_webview_window("main") {
+        apply_win32_window_icons(&win);
         let _ = win.show();
         let _ = win.unminimize();
         let _ = win.set_focus();
@@ -323,7 +425,7 @@ pub fn run() {
                 &mut logs,
                 "success",
                 format!(
-                    "轻呈客户端已启动（离线渲染端口 127.0.0.1:{}，内置离线 Three.js）",
+                    "轻呈客户端已启动（离线端口 127.0.0.1:{}，内置 Three.js / OrbitControls / ECharts / KaTeX）",
                     port
                 ),
             );
@@ -349,6 +451,12 @@ pub fn run() {
                 store,
                 core: Arc::clone(&core),
             });
+
+            // Explicitly set Windows taskbar (ICON_BIG) and class icons on the main window
+            // because tauri-runtime-wry/tao only sets ICON_SMALL and unsets ICON_BIG.
+            if let Some(main_win) = app.get_webview_window("main") {
+                apply_win32_window_icons(&main_win);
+            }
 
             // Build System Tray
             let show_item = MenuItem::with_id(app, "show", "显示主界面", true, None::<&str>)?;
@@ -495,6 +603,9 @@ pub fn run() {
             get_status,
             update_config,
             insert_html_box,
+            cache_glb_model,
+            get_selected_widget,
+            update_selected_widget,
             export_emergency_web,
             toggle_widget_fullscreen,
             set_inline_preview,

@@ -55,6 +55,7 @@ namespace Prena.Addin
                 Action<string> drawerHandler = delegate (string act)
                 {
                     if (act == "insert") OnInsertPortalClick(null);
+                    else if (act == "edit-selected") OnEditPortalClick(null);
                     else if (act == "export") OnExportWebClick(null);
                 };
                 _controller = new SlideController((object)_app, drawerHandler);
@@ -124,7 +125,8 @@ namespace Prena.Addin
     <tabs>
       <tab id=""tabPrena"" label=""轻呈"">
         <group id=""grpInsert"" label=""交互课件"">
-          <button id=""btnInsertPortal"" label=""插入 3D / HTML 课件"" size=""large"" imageMso=""WebPagePreview"" onAction=""OnInsertPortalClick"" screentip=""插入可交互 3D 或 HTML 课件"" supertip=""打开轻呈工作台，预览并自动截取封面图插入当前幻灯片。"" />
+          <button id=""btnInsertPortal"" label=""插入 3D / HTML 课件"" size=""large"" imageMso=""WebPagePreview"" onAction=""OnInsertPortalClick"" screentip=""插入可交互 3D 或 HTML 课件"" supertip=""打开轻呈工作台，挑选 K12 教研模板或粘贴 HTML，自动截取封面图插入当前幻灯片。"" />
+          <button id=""btnEditPortal"" label=""编辑选中课件"" size=""large"" imageMso=""EditDocument"" onAction=""OnEditPortalClick"" screentip=""二次编辑当前选中的轻呈封面图"" supertip=""单击选中幻灯片里已插入的轻呈封面图后点击此按钮，原地修改代码与封面且保持原有排版不变。"" />
           <button id=""btnToggleDrawer"" label=""右侧抽屉"" size=""large"" imageMso=""TaskPane"" onAction=""OnToggleDrawerClick"" screentip=""打开或收起右侧抽屉面板"" supertip=""在 PPT / WPS 右侧展开或收起轻呈任务抽屉。"" />
           <button id=""btnExportWeb"" label=""应急导出网页包"" size=""large"" imageMso=""ExportHtmlDocument"" onAction=""OnExportWebClick"" screentip=""导出离线应急网页"" supertip=""把当前 PPT 里所有交互页一键导出为纯离线 HTML 文件夹，防止极端教室环境翻车。"" />
         </group>
@@ -145,6 +147,29 @@ namespace Prena.Addin
         public void OnInsertPortalClick(object control)
         {
             if (_controller == null) return;
+            _controller.Server.SetEditTargetJson("{\"widget\":null}");
+            OpenStudioDialog();
+        }
+
+        public void OnEditPortalClick(object control)
+        {
+            if (_controller == null) return;
+            SelectedWidgetInfo selected = _controller.TryReadSelectedWidget();
+            if (selected == null)
+            {
+                MessageBox.Show(
+                    "请先在幻灯片中单击选中一个已插入的轻呈封面图或交互框，再点击「编辑选中课件」。",
+                    "轻呈PPT插件",
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Information);
+                return;
+            }
+            _controller.Server.SetEditTargetJson(_controller.BuildEditTargetJson(selected));
+            OpenStudioDialog();
+        }
+
+        private void OpenStudioDialog()
+        {
             InsertDialogResultData result = null;
             try
             {
@@ -158,7 +183,7 @@ namespace Prena.Addin
             }
             catch (Exception ex)
             {
-                MessageBox.Show("打开插入窗口失败：" + ex.Message, "轻呈PPT插件", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                MessageBox.Show("打开工作台窗口失败：" + ex.Message, "轻呈PPT插件", MessageBoxButtons.OK, MessageBoxIcon.Error);
                 return;
             }
 
@@ -166,7 +191,14 @@ namespace Prena.Addin
 
             try
             {
-                _controller.InsertWidgetToActiveSlide(result);
+                if (result.IsUpdate)
+                {
+                    _controller.UpdateSelectedWidgetInPlace(result);
+                }
+                else
+                {
+                    _controller.InsertWidgetToActiveSlide(result);
+                }
             }
             catch (Exception ex)
             {

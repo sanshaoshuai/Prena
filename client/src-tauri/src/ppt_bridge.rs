@@ -1,4 +1,12 @@
-use crate::models::{ExportResult, InsertHtmlRequest, InsertHtmlResult, PhysicalRect, PortalWidget, SlideShowSnapshot};
+use crate::local_server::{
+    decode_base64_str, encode_base64_bytes, extract_model_id_from_html, offline_lib_entries,
+    register_embedded_model, resolve_model_bytes, rewrite_offline_lib_urls,
+    set_active_presentation_dir,
+};
+use crate::models::{
+    EditableWidget, ExportResult, InsertHtmlRequest, InsertHtmlResult, PhysicalRect, PortalWidget,
+    SlideShowSnapshot, UpdateWidgetRequest,
+};
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
@@ -508,6 +516,8 @@ mod win_impl {
                     pres_dir = Some(p);
                 }
             }
+            set_active_presentation_dir(pres_dir.clone());
+            sync_embedded_models_from_pres(&pres);
             if let Ok(ps) = get_prop(&pres, "PageSetup").and_then(|v| var_to_dispatch(&v)) {
                 if let Ok(w) = get_prop(&ps, "SlideWidth").and_then(|v| var_to_f64(&v)) {
                     if w > 10.0 {
@@ -665,6 +675,108 @@ mod win_impl {
         Ok(out)
     }
 
+    const MAX_EMBEDDED_GLB_BYTES: usize = 2_621_440; // 2.5 MB single-PPTX embed threshold
+
+    fn extract_xml_attr(xml: &str, attr_name: &str) -> Option<String> {
+        let token = format!("{}=\"", attr_name);
+        let start = xml.find(&token)? + token.len();
+        let end = xml[start..].find('"')?;
+        Some(xml[start..start + end].to_string())
+    }
+
+    fn extract_xml_inner_text(xml: &str, tag_name: &str) -> Option<String> {
+        let open = xml.find(&format!("<{}", tag_name))?;
+        let gt = xml[open..].find('>')? + open + 1;
+        let close = xml[gt..].find(&format!("</{}>", tag_name))? + gt;
+        Some(xml[gt..close].to_string())
+    }
+
+    fn sync_embedded_models_from_pres(pres: &IDispatch) {
+        let Ok(parts) = get_prop(pres, "CustomXMLParts").and_then(|v| var_to_dispatch(&v)) else {
+            return;
+        };
+        let count = get_prop(&parts, "Count")
+            .and_then(|v| var_to_i32(&v))
+            .unwrap_or(0);
+        for i in 1..=count {
+            let Ok(part) = call_method(&parts, "Item", vec![VARIANT::from(i)])
+                .and_then(|v| var_to_dispatch(&v))
+            else {
+                continue;
+            };
+            let Ok(xml) = get_prop(&part, "XML").and_then(|v| var_to_string(&v)) else {
+                continue;
+            };
+            if !xml.contains("PrenaModel") {
+                continue;
+            }
+            if let (Some(id), Some(b64)) = (
+                extract_xml_attr(&xml, "id"),
+                extract_xml_inner_text(&xml, "PrenaModel"),
+            ) {
+                if let Ok(bytes) = decode_base64_str(b64.trim()) {
+                    register_embedded_model(&id, bytes);
+                }
+            }
+        }
+    }
+
+    fn persist_model_asset(pres: &IDispatch, model_id: Option<&str>, html: &str) {
+        let id = model_id
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| s.to_string())
+            .or_else(|| extract_model_id_from_html(html));
+        let Some(id) = id else {
+            return;
+        };
+        let Some(bytes) = resolve_model_bytes(&id) else {
+            return;
+        };
+
+        // 1. Save sidecar copy beside .pptx when saved
+        if let Ok(pres_dir) = get_prop(pres, "Path").and_then(|v| var_to_string(&v)) {
+            if !pres_dir.is_empty() {
+                set_active_presentation_dir(Some(pres_dir.clone()));
+                let sidecar_dir = Path::new(&pres_dir).join("prena_models");
+                let _ = std::fs::create_dir_all(&sidecar_dir);
+                let _ = std::fs::write(sidecar_dir.join(&id), &bytes);
+            }
+        }
+
+        // 2. Embed into Presentation.CustomXMLParts for single-PPTX portability (<= 2.5 MB)
+        register_embedded_model(&id, bytes.clone());
+        if bytes.len() <= MAX_EMBEDDED_GLB_BYTES {
+            if let Ok(parts) = get_prop(pres, "CustomXMLParts").and_then(|v| var_to_dispatch(&v)) {
+                let count = get_prop(&parts, "Count")
+                    .and_then(|v| var_to_i32(&v))
+                    .unwrap_or(0);
+                for i in (1..=count).rev() {
+                    if let Ok(part) = call_method(&parts, "Item", vec![VARIANT::from(i)])
+                        .and_then(|v| var_to_dispatch(&v))
+                    {
+                        if let Ok(xml) = get_prop(&part, "XML").and_then(|v| var_to_string(&v)) {
+                            if xml.contains("PrenaModel")
+                                && extract_xml_attr(&xml, "id").as_deref() == Some(id.as_str())
+                            {
+                                let _ = call_method(&part, "Delete", vec![]);
+                            }
+                        }
+                    }
+                }
+                let b64 = encode_base64_bytes(&bytes);
+                let model_xml = format!(
+                    "<PrenaModel xmlns=\"urn:prena:model\" id=\"{}\">{}</PrenaModel>",
+                    id, b64
+                );
+                let _ = call_method(
+                    &parts,
+                    "Add",
+                    vec![VARIANT::from(BSTR::from(model_xml.as_str()))],
+                );
+            }
+        }
+    }
+
     pub fn insert_html_to_active_slide(req: &InsertHtmlRequest) -> Result<InsertHtmlResult, String> {
         let _guard = ComGuard::init();
         let (host_app, app) = connect_host()
@@ -684,6 +796,7 @@ mod win_impl {
             .unwrap_or(1);
 
         let pres = get_prop(&app, "ActivePresentation").and_then(|v| var_to_dispatch(&v))?;
+        persist_model_asset(&pres, req.model_id.as_deref(), &req.html);
         let mut slide_w = 960.0_f32;
         let mut slide_h = 540.0_f32;
         if let Ok(ps) = get_prop(&pres, "PageSetup").and_then(|v| var_to_dispatch(&v)) {
@@ -840,7 +953,268 @@ mod win_impl {
         })
     }
 
-    pub fn export_all_html_widgets(three_js_code: &str) -> Result<ExportResult, String> {
+    pub fn get_selected_widget() -> Result<Option<EditableWidget>, String> {
+        let _guard = ComGuard::init();
+        let (_, app) = connect_host()
+            .ok_or("请先打开 Microsoft PowerPoint 或 WPS 演示中的课件文件")?;
+        let pres = get_prop(&app, "ActivePresentation")
+            .and_then(|v| var_to_dispatch(&v))
+            .map_err(|_| "未找到已打开的演示文稿")?;
+        let pres_dir = get_prop(&pres, "Path")
+            .and_then(|v| var_to_string(&v))
+            .ok()
+            .filter(|s| !s.is_empty());
+        set_active_presentation_dir(pres_dir.clone());
+        sync_embedded_models_from_pres(&pres);
+
+        let active_win = get_prop(&app, "ActiveWindow")
+            .and_then(|v| var_to_dispatch(&v))
+            .map_err(|_| "未找到活动演示文稿窗口")?;
+        let sel = get_prop(&active_win, "Selection")
+            .and_then(|v| var_to_dispatch(&v))
+            .map_err(|_| "无法读取当前选中内容")?;
+        let sel_type = get_prop(&sel, "Type")
+            .and_then(|v| var_to_i32(&v))
+            .unwrap_or(0);
+        // ppSelectionShapes = 2
+        if sel_type != 2 {
+            return Ok(None);
+        }
+
+        let shape_range = match get_prop(&sel, "ShapeRange").and_then(|v| var_to_dispatch(&v)) {
+            Ok(sr) => sr,
+            Err(_) => return Ok(None),
+        };
+        let count = get_prop(&shape_range, "Count")
+            .and_then(|v| var_to_i32(&v))
+            .unwrap_or(0);
+        if count < 1 {
+            return Ok(None);
+        }
+
+        let shape = call_method(&shape_range, "Item", vec![VARIANT::from(1i32)])
+            .and_then(|v| var_to_dispatch(&v))?;
+        let Some(html) = read_shape_html(&shape, pres_dir.as_deref()) else {
+            return Ok(None);
+        };
+
+        let slide_index = get_prop(&active_win, "View")
+            .and_then(|v| var_to_dispatch(&v))
+            .and_then(|view| get_prop(&view, "Slide"))
+            .and_then(|v| var_to_dispatch(&v))
+            .and_then(|s| get_prop(&s, "SlideIndex"))
+            .and_then(|v| var_to_i32(&v))
+            .unwrap_or(1);
+
+        let shape_id = get_prop(&shape, "Id")
+            .and_then(|v| var_to_i32(&v))
+            .map(|id| id.to_string())
+            .unwrap_or_default();
+        let shape_name = get_prop(&shape, "Name")
+            .and_then(|v| var_to_string(&v))
+            .unwrap_or_else(|_| "轻呈封面图".to_string());
+        let title = extract_title(&html, &shape_name);
+
+        Ok(Some(EditableWidget {
+            shape_id,
+            shape_name,
+            slide_index,
+            title,
+            html,
+        }))
+    }
+
+    pub fn update_selected_widget(req: &UpdateWidgetRequest) -> Result<InsertHtmlResult, String> {
+        let _guard = ComGuard::init();
+        let (host_app, app) = connect_host()
+            .ok_or("请先打开 Microsoft PowerPoint 或 WPS 演示")?;
+        let pres = get_prop(&app, "ActivePresentation")
+            .and_then(|v| var_to_dispatch(&v))
+            .map_err(|_| "未找到已打开的演示文稿")?;
+        persist_model_asset(&pres, req.model_id.as_deref(), &req.html);
+        let active_win = get_prop(&app, "ActiveWindow")
+            .and_then(|v| var_to_dispatch(&v))
+            .map_err(|_| "未找到活动演示文稿窗口")?;
+
+        let slide = if req.target_slide_index > 0 {
+            get_prop(&pres, "Slides")
+                .and_then(|v| var_to_dispatch(&v))
+                .and_then(|slides| {
+                    call_method(&slides, "Item", vec![VARIANT::from(req.target_slide_index)])
+                })
+                .and_then(|v| var_to_dispatch(&v))
+                .ok()
+        } else {
+            None
+        }
+        .or_else(|| {
+            get_prop(&active_win, "View")
+                .and_then(|v| var_to_dispatch(&v))
+                .and_then(|view| get_prop(&view, "Slide"))
+                .and_then(|v| var_to_dispatch(&v))
+                .ok()
+        })
+        .ok_or("未能定位目标幻灯片，请先选中对应页面")?;
+
+        let slide_index = get_prop(&slide, "SlideIndex")
+            .and_then(|v| var_to_i32(&v))
+            .unwrap_or(req.target_slide_index.max(1));
+        let shapes = get_prop(&slide, "Shapes").and_then(|v| var_to_dispatch(&v))?;
+        let count = get_prop(&shapes, "Count")
+            .and_then(|v| var_to_i32(&v))
+            .unwrap_or(0);
+
+        let mut target_shape = None;
+        for i in 1..=count {
+            let Ok(s) = call_method(&shapes, "Item", vec![VARIANT::from(i)])
+                .and_then(|v| var_to_dispatch(&v))
+            else {
+                continue;
+            };
+            let sid = get_prop(&s, "Id")
+                .and_then(|v| var_to_i32(&v))
+                .map(|id| id.to_string())
+                .unwrap_or_default();
+            let sname = get_prop(&s, "Name")
+                .and_then(|v| var_to_string(&v))
+                .unwrap_or_default();
+            if !req.target_shape_id.is_empty() && sid == req.target_shape_id {
+                target_shape = Some(s);
+                break;
+            }
+            if !req.target_shape_name.is_empty() && sname == req.target_shape_name {
+                target_shape = Some(s);
+            }
+        }
+
+        if target_shape.is_none() {
+            if let Ok(sel) = get_prop(&active_win, "Selection").and_then(|v| var_to_dispatch(&v)) {
+                if get_prop(&sel, "Type").and_then(|v| var_to_i32(&v)).unwrap_or(0) == 2 {
+                    if let Ok(sr) = get_prop(&sel, "ShapeRange").and_then(|v| var_to_dispatch(&v)) {
+                        if let Ok(s) = call_method(&sr, "Item", vec![VARIANT::from(1i32)])
+                            .and_then(|v| var_to_dispatch(&v))
+                        {
+                            target_shape = Some(s);
+                        }
+                    }
+                }
+            }
+        }
+
+        let old_shape =
+            target_shape.ok_or("未在目标幻灯片中找到要更新的轻呈图形（可能已被删除）")?;
+        let old_name = get_prop(&old_shape, "Name")
+            .and_then(|v| var_to_string(&v))
+            .unwrap_or_else(|_| "轻呈封面图".to_string());
+
+        let tagged_html = if req.html.contains("prena:title=") {
+            req.html.clone()
+        } else {
+            format!("<!--prena:title={}-->\n{}", req.title, req.html)
+        };
+
+        let has_new_cover = !req.keep_existing_cover
+            && req
+                .cover_image_base64
+                .as_ref()
+                .map(|s| !s.trim().is_empty())
+                .unwrap_or(false);
+
+        if !has_new_cover {
+            put_prop(
+                &old_shape,
+                "AlternativeText",
+                VARIANT::from(BSTR::from(tagged_html.as_str())),
+            )?;
+            return Ok(InsertHtmlResult {
+                host_app,
+                slide_index,
+                shape_name: old_name,
+            });
+        }
+
+        let left = get_prop(&old_shape, "Left")
+            .and_then(|v| var_to_f64(&v))
+            .unwrap_or(100.0) as f32;
+        let top = get_prop(&old_shape, "Top")
+            .and_then(|v| var_to_f64(&v))
+            .unwrap_or(80.0) as f32;
+        let width = get_prop(&old_shape, "Width")
+            .and_then(|v| var_to_f64(&v))
+            .unwrap_or(500.0) as f32;
+        let height = get_prop(&old_shape, "Height")
+            .and_then(|v| var_to_f64(&v))
+            .unwrap_or(360.0) as f32;
+        let old_z = get_prop(&old_shape, "ZOrderPosition")
+            .and_then(|v| var_to_i32(&v))
+            .unwrap_or(0);
+
+        let b64 = req.cover_image_base64.as_deref().unwrap_or("");
+        let bytes = decode_base64(b64)?;
+        let ext = if b64.starts_with("data:image/jpeg") || b64.starts_with("data:image/jpg") {
+            "jpg"
+        } else {
+            "png"
+        };
+        let temp_path = std::env::temp_dir().join(format!(
+            "prena_cover_upd_{}.{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis(),
+            ext
+        ));
+        std::fs::write(&temp_path, &bytes).map_err(|e| format!("写入临时封面图失败: {}", e))?;
+
+        let path_str = temp_path.to_string_lossy().to_string();
+        let pic_res = call_method(
+            &shapes,
+            "AddPicture",
+            vec![
+                VARIANT::from(BSTR::from(path_str.as_str())),
+                VARIANT::from(0i32),
+                VARIANT::from(-1i32),
+                VARIANT::from(left),
+                VARIANT::from(top),
+                VARIANT::from(width),
+                VARIANT::from(height),
+            ],
+        )
+        .and_then(|v| var_to_dispatch(&v));
+        let _ = std::fs::remove_file(&temp_path);
+        let new_shape = pic_res?;
+
+        put_prop(
+            &new_shape,
+            "AlternativeText",
+            VARIANT::from(BSTR::from(tagged_html.as_str())),
+        )?;
+
+        if old_z > 0 {
+            for _ in 0..200 {
+                let cur_z = get_prop(&new_shape, "ZOrderPosition")
+                    .and_then(|v| var_to_i32(&v))
+                    .unwrap_or(0);
+                if cur_z <= old_z {
+                    break;
+                }
+                let _ = call_method(&new_shape, "ZOrder", vec![VARIANT::from(3i32)]);
+            }
+        }
+
+        let _ = call_method(&old_shape, "Delete", vec![]);
+        let new_name = get_prop(&new_shape, "Name")
+            .and_then(|v| var_to_string(&v))
+            .unwrap_or(old_name);
+
+        Ok(InsertHtmlResult {
+            host_app,
+            slide_index,
+            shape_name: new_name,
+        })
+    }
+
+    pub fn export_all_html_widgets() -> Result<ExportResult, String> {
         let _guard = ComGuard::init();
         let (_, app) = connect_host()
             .ok_or("请先打开 Microsoft PowerPoint 或 WPS 演示中的课件文件")?;
@@ -869,11 +1243,13 @@ mod win_impl {
         let out_dir = base_out.join(format!("{}_应急网页版", clean_stem));
         std::fs::create_dir_all(&out_dir).map_err(|e| format!("创建导出目录失败: {}", e))?;
 
-        // Write offline three.min.js alongside exported pages
+        // Write all K12 offline libraries alongside exported pages
         let libs_dir = out_dir.join("libs");
         std::fs::create_dir_all(&libs_dir).map_err(|e| format!("创建 libs 目录失败: {}", e))?;
-        std::fs::write(libs_dir.join("three.min.js"), three_js_code)
-            .map_err(|e| format!("写入 three.min.js 失败: {}", e))?;
+        for (name, _, content) in offline_lib_entries() {
+            std::fs::write(libs_dir.join(name), content)
+                .map_err(|e| format!("写入 {} 失败: {}", name, e))?;
+        }
 
         let slides = get_prop(&pres, "Slides").and_then(|v| var_to_dispatch(&v))?;
         let slide_count = get_prop(&slides, "Count")
@@ -911,9 +1287,28 @@ mod win_impl {
                     .unwrap_or_else(|_| format!("第{}页互动{}", s_idx, local_n));
                 let title = extract_title(&raw_html, &shape_name);
 
-                let final_html = raw_html
-                    .replace("local://three.min.js", "./libs/three.min.js")
-                    .replace("/libs/three.min.js", "./libs/three.min.js");
+                let mut final_html = rewrite_offline_lib_urls(&raw_html, true, "./libs/");
+                if let Some(model_id) = extract_model_id_from_html(&raw_html) {
+                    if let Some(model_bytes) = resolve_model_bytes(&model_id) {
+                        if model_bytes.len() <= 4_194_304
+                            && final_html.contains("MODEL_INLINE_B64 = \"\"")
+                        {
+                            let b64 = encode_base64_bytes(&model_bytes);
+                            final_html = final_html.replace(
+                                "MODEL_INLINE_B64 = \"\"",
+                                &format!("MODEL_INLINE_B64 = \"{}\"", b64),
+                            );
+                        } else {
+                            let models_dir = out_dir.join("models");
+                            let _ = std::fs::create_dir_all(&models_dir);
+                            let _ = std::fs::write(models_dir.join(&model_id), &model_bytes);
+                            final_html = final_html.replace(
+                                &format!("/models/{}", model_id),
+                                &format!("./models/{}", model_id),
+                            );
+                        }
+                    }
+                }
 
                 let filename = format!("slide_{:02}_{}.html", s_idx, local_n);
                 std::fs::write(out_dir.join(&filename), final_html)
@@ -1003,12 +1398,18 @@ mod win_impl {
     pub fn insert_html_to_active_slide(_req: &InsertHtmlRequest) -> Result<InsertHtmlResult, String> {
         Err("当前操作系统暂未实现一键插入".to_string())
     }
-    pub fn export_all_html_widgets(_three_js_code: &str) -> Result<ExportResult, String> {
+    pub fn get_selected_widget() -> Result<Option<EditableWidget>, String> {
+        Err("当前操作系统暂未实现读取选中图形".to_string())
+    }
+    pub fn update_selected_widget(_req: &UpdateWidgetRequest) -> Result<InsertHtmlResult, String> {
+        Err("当前操作系统暂未实现原地更新".to_string())
+    }
+    pub fn export_all_html_widgets() -> Result<ExportResult, String> {
         Err("当前操作系统暂未实现批量导出".to_string())
     }
 }
 
 pub use win_impl::{
-    export_all_html_widgets, insert_html_to_active_slide, navigate_slideshow, poll_slideshow_once,
-    ComGuard,
+    export_all_html_widgets, get_selected_widget, insert_html_to_active_slide, navigate_slideshow,
+    poll_slideshow_once, update_selected_widget, ComGuard,
 };

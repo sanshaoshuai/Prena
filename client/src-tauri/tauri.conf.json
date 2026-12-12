@@ -1,22 +1,22 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "轻呈客户端",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "identifier": "com.prena.client",
   "build": {
-    "beforeDevCommand": "npm run dev",
-    "devUrl": "http://localhost:1420",
-    "beforeBuildCommand": "npm run build",
-    "frontendDist": "../dist"
+    "beforeDevCommand": "cd ../studio-ui && npm run dev",
+    "devUrl": "http://localhost:1420/#client",
+    "beforeBuildCommand": "cd ../studio-ui && npm run build",
+    "frontendDist": "../../studio-ui/dist"
   },
   "app": {
     "windows": [
       {
         "label": "main",
         "title": "轻呈客户端 — Prena",
-        "width": 960,
-        "height": 680,
-        "minWidth": 820,
+        "width": 1040,
+        "height": 700,
+        "minWidth": 860,
         "minHeight": 580,
         "center": true
       }

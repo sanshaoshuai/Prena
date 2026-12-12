@@ -5,6 +5,7 @@ using System.Net;
 using System.Net.Sockets;
 using System.Reflection;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading;
 
 namespace Prena.Addin
@@ -22,12 +23,45 @@ namespace Prena.Addin
         private readonly TcpListener _listener;
         private readonly object _lock = new object();
         private readonly Dictionary<string, PortalHtmlEntry> _store = new Dictionary<string, PortalHtmlEntry>();
+        private readonly Dictionary<string, byte[]> _embeddedModels = new Dictionary<string, byte[]>(StringComparer.OrdinalIgnoreCase);
+        private string _activePresentationDir;
         private readonly Action<string> _onNavigate;
         private readonly Action<string> _onToggleFullscreen;
         private readonly Action<string> _onDrawerAction;
         private volatile bool _running;
-        private static string _threeJsCache;
-        private static byte[] _logoPngCache;
+        private string _editTargetJson = "{\"widget\":null}";
+
+        private static readonly Dictionary<string, byte[]> _resourceCache = new Dictionary<string, byte[]>(StringComparer.OrdinalIgnoreCase);
+        private static readonly object _resLock = new object();
+
+        public static readonly string[] OfflineLibNames = new string[]
+        {
+            "three.min.js",
+            "OrbitControls.js",
+            "GLTFLoader.js",
+            "echarts.min.js",
+            "katex.min.js",
+            "katex.min.css"
+        };
+
+        private static readonly Regex RxThreeCdn = new Regex(
+            @"https?://[^\s""'<>]+?/three(?:\.min)?\.js(?:\?[^\s""'<>]*)?",
+            RegexOptions.IgnoreCase | RegexOptions.Compiled);
+        private static readonly Regex RxOrbitCdn = new Regex(
+            @"https?://[^\s""'<>]+?/OrbitControls(?:\.min)?\.js(?:\?[^\s""'<>]*)?",
+            RegexOptions.IgnoreCase | RegexOptions.Compiled);
+        private static readonly Regex RxGltfLoaderCdn = new Regex(
+            @"https?://[^\s""'<>]+?/GLTFLoader(?:\.min)?\.js(?:\?[^\s""'<>]*)?",
+            RegexOptions.IgnoreCase | RegexOptions.Compiled);
+        private static readonly Regex RxEchartsCdn = new Regex(
+            @"https?://[^\s""'<>]+?/echarts(?:\.min)?\.js(?:\?[^\s""'<>]*)?",
+            RegexOptions.IgnoreCase | RegexOptions.Compiled);
+        private static readonly Regex RxKatexJsCdn = new Regex(
+            @"https?://[^\s""'<>]+?/katex(?:\.min)?\.js(?:\?[^\s""'<>]*)?",
+            RegexOptions.IgnoreCase | RegexOptions.Compiled);
+        private static readonly Regex RxKatexCssCdn = new Regex(
+            @"https?://[^\s""'<>]+?/katex(?:\.min)?\.css(?:\?[^\s""'<>]*)?",
+            RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
         public int Port { get; private set; }
 
@@ -47,42 +81,134 @@ namespace Prena.Addin
             acceptThread.Start();
         }
 
-        public static string GetEmbeddedThreeJs()
+        public static byte[] GetEmbeddedBytes(string resourceName)
         {
-            if (_threeJsCache != null) return _threeJsCache;
-            Assembly asm = Assembly.GetExecutingAssembly();
-            using (Stream stream = asm.GetManifestResourceStream("three.min.js"))
+            lock (_resLock)
             {
-                if (stream == null)
+                byte[] cached;
+                if (_resourceCache.TryGetValue(resourceName, out cached))
                 {
-                    _threeJsCache = "/* three.min.js resource missing */";
-                    return _threeJsCache;
+                    return cached;
                 }
-                using (StreamReader reader = new StreamReader(stream, Encoding.UTF8))
+                Assembly asm = Assembly.GetExecutingAssembly();
+                using (Stream stream = asm.GetManifestResourceStream(resourceName))
                 {
-                    _threeJsCache = reader.ReadToEnd();
-                    return _threeJsCache;
+                    if (stream == null)
+                    {
+                        cached = new byte[0];
+                    }
+                    else
+                    {
+                        using (MemoryStream ms = new MemoryStream())
+                        {
+                            stream.CopyTo(ms);
+                            cached = ms.ToArray();
+                        }
+                    }
                 }
+                _resourceCache[resourceName] = cached;
+                return cached;
             }
         }
 
-        public static byte[] GetEmbeddedLogoPng()
+        public static string GetEmbeddedText(string resourceName)
         {
-            if (_logoPngCache != null) return _logoPngCache;
-            Assembly asm = Assembly.GetExecutingAssembly();
-            using (Stream stream = asm.GetManifestResourceStream("prena-logo.png"))
+            byte[] bytes = GetEmbeddedBytes(resourceName);
+            return bytes.Length > 0 ? Encoding.UTF8.GetString(bytes) : "";
+        }
+
+        public static string GetLocalModelsCacheDir()
+        {
+            string dir = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "Prena",
+                "Models");
+            Directory.CreateDirectory(dir);
+            return dir;
+        }
+
+        public static string CacheLocalModelFile(string sourcePath, out long fileSizeBytes)
+        {
+            byte[] bytes = File.ReadAllBytes(sourcePath);
+            fileSizeBytes = bytes.Length;
+
+            string rawStem = Path.GetFileNameWithoutExtension(sourcePath) ?? "model";
+            StringBuilder clean = new StringBuilder();
+            for (int i = 0; i < rawStem.Length; i++)
             {
-                if (stream == null)
+                char c = rawStem[i];
+                if (char.IsLetterOrDigit(c) || c == '_' || c == '-') clean.Append(c);
+                else if (clean.Length > 0 && clean[clean.Length - 1] != '_') clean.Append('_');
+            }
+            string stem = clean.ToString().Trim('_');
+            if (stem.Length == 0) stem = "model";
+            if (stem.Length > 32) stem = stem.Substring(0, 32);
+
+            string hashHex;
+            using (System.Security.Cryptography.SHA256 sha = System.Security.Cryptography.SHA256.Create())
+            {
+                byte[] hash = sha.ComputeHash(bytes);
+                hashHex = BitConverter.ToString(hash, 0, 4).Replace("-", "").ToLowerInvariant();
+            }
+
+            string modelId = string.Format("{0}_{1}.glb", stem, hashHex);
+            string dest = Path.Combine(GetLocalModelsCacheDir(), modelId);
+            File.WriteAllBytes(dest, bytes);
+            return modelId;
+        }
+
+        public void SetActivePresentationDir(string dir)
+        {
+            lock (_lock)
+            {
+                _activePresentationDir = dir;
+            }
+        }
+
+        public void RegisterEmbeddedModel(string modelId, byte[] bytes)
+        {
+            if (string.IsNullOrEmpty(modelId) || bytes == null || bytes.Length == 0) return;
+            lock (_lock)
+            {
+                _embeddedModels[Path.GetFileName(modelId)] = bytes;
+            }
+        }
+
+        public byte[] ResolveModelBytes(string modelId)
+        {
+            if (string.IsNullOrEmpty(modelId)) return null;
+            string safeId = Path.GetFileName(modelId);
+            string presDir;
+            byte[] memBytes = null;
+            lock (_lock)
+            {
+                presDir = _activePresentationDir;
+                _embeddedModels.TryGetValue(safeId, out memBytes);
+            }
+
+            if (!string.IsNullOrEmpty(presDir))
+            {
+                string sidecar = Path.Combine(presDir, "prena_models", safeId);
+                if (File.Exists(sidecar))
                 {
-                    _logoPngCache = new byte[0];
-                    return _logoPngCache;
+                    try { return File.ReadAllBytes(sidecar); } catch { }
                 }
-                using (MemoryStream ms = new MemoryStream())
-                {
-                    stream.CopyTo(ms);
-                    _logoPngCache = ms.ToArray();
-                    return _logoPngCache;
-                }
+            }
+
+            string cachePath = Path.Combine(GetLocalModelsCacheDir(), safeId);
+            if (File.Exists(cachePath))
+            {
+                try { return File.ReadAllBytes(cachePath); } catch { }
+            }
+
+            return memBytes;
+        }
+
+        public void SetEditTargetJson(string json)
+        {
+            lock (_lock)
+            {
+                _editTargetJson = string.IsNullOrEmpty(json) ? "{\"widget\":null}" : json;
             }
         }
 
@@ -101,12 +227,12 @@ namespace Prena.Addin
 
         public string GetDrawerUrl()
         {
-            return string.Format("http://127.0.0.1:{0}/drawer", Port);
+            return string.Format("http://127.0.0.1:{0}/drawer#plugin-drawer", Port);
         }
 
         public string GetStudioUrl()
         {
-            return string.Format("http://127.0.0.1:{0}/studio", Port);
+            return string.Format("http://127.0.0.1:{0}/studio#plugin-studio", Port);
         }
 
         private void AcceptLoop()
@@ -223,27 +349,39 @@ namespace Prena.Addin
                         return;
                     }
 
-                    if (path == "/assets/logo.png")
+                    string cleanPath = path;
+                    int qIdx = cleanPath.IndexOf('?');
+                    if (qIdx >= 0) cleanPath = cleanPath.Substring(0, qIdx);
+
+                    if (cleanPath == "/assets/logo.png")
                     {
-                        SendResponse(ns, "200 OK", "image/png", GetEmbeddedLogoPng());
+                        SendResponse(ns, "200 OK", "image/png", GetEmbeddedBytes("prena-logo.png"));
                         return;
                     }
 
-                    if (path == "/studio" || path.StartsWith("/studio?"))
+                    if (cleanPath == "/studio" || cleanPath == "/drawer")
                     {
-                        byte[] bytes = Encoding.UTF8.GetBytes(StudioUiBuilder.BuildStudioHtml());
-                        SendResponse(ns, "200 OK", "text/html; charset=utf-8", bytes);
+                        byte[] appBytes = GetEmbeddedBytes("studio-app.html");
+                        SendResponse(ns, "200 OK", "text/html; charset=utf-8", appBytes);
                         return;
                     }
 
-                    if (path == "/api/templates")
+                    if (cleanPath == "/api/templates")
                     {
-                        byte[] bytes = Encoding.UTF8.GetBytes(StudioUiBuilder.BuildTemplatesJson());
-                        SendResponse(ns, "200 OK", "application/json; charset=utf-8", bytes);
+                        byte[] tplBytes = GetEmbeddedBytes("templates.json");
+                        SendResponse(ns, "200 OK", "application/json; charset=utf-8", tplBytes);
                         return;
                     }
 
-                    if (method == "POST" && path == "/api/studio-preview")
+                    if (cleanPath == "/api/edit-target")
+                    {
+                        string json;
+                        lock (_lock) { json = _editTargetJson; }
+                        SendResponse(ns, "200 OK", "application/json; charset=utf-8", Encoding.UTF8.GetBytes(json));
+                        return;
+                    }
+
+                    if (method == "POST" && cleanPath == "/api/studio-preview")
                     {
                         SetEntry("__studio_preview__", new PortalHtmlEntry
                         {
@@ -256,7 +394,7 @@ namespace Prena.Addin
                         return;
                     }
 
-                    if (path == "/studio-preview" || path.StartsWith("/studio-preview?"))
+                    if (cleanPath == "/studio-preview")
                     {
                         PortalHtmlEntry entry = null;
                         lock (_lock)
@@ -265,18 +403,11 @@ namespace Prena.Addin
                         }
                         if (entry != null)
                         {
-                            string html = RewriteThreeJsUrls(entry.Html ?? "", true);
+                            string html = RewriteOfflineLibUrls(entry.Html ?? "", true, "/libs/");
                             SendResponse(ns, "200 OK", "text/html; charset=utf-8", Encoding.UTF8.GetBytes(html));
                             return;
                         }
                         SendResponse(ns, "200 OK", "text/html; charset=utf-8", Encoding.UTF8.GetBytes("<!doctype html><html><body style='margin:0;background:#0f172a'></body></html>"));
-                        return;
-                    }
-
-                    if (path == "/drawer" || path.StartsWith("/drawer?"))
-                    {
-                        byte[] drawerBytes = Encoding.UTF8.GetBytes(StudioUiBuilder.BuildDrawerHtml());
-                        SendResponse(ns, "200 OK", "text/html; charset=utf-8", drawerBytes);
                         return;
                     }
 
@@ -290,11 +421,29 @@ namespace Prena.Addin
                         return;
                     }
 
-                    if (path == "/libs/three.min.js")
+                    if (cleanPath.StartsWith("/libs/"))
                     {
-                        byte[] jsBytes = Encoding.UTF8.GetBytes(GetEmbeddedThreeJs());
-                        SendResponse(ns, "200 OK", "application/javascript; charset=utf-8", jsBytes);
-                        return;
+                        string libName = cleanPath.Substring("/libs/".Length);
+                        byte[] libBytes = GetEmbeddedBytes(libName);
+                        if (libBytes.Length > 0)
+                        {
+                            string mime = libName.EndsWith(".css", StringComparison.OrdinalIgnoreCase)
+                                ? "text/css; charset=utf-8"
+                                : "application/javascript; charset=utf-8";
+                            SendResponse(ns, "200 OK", mime, libBytes);
+                            return;
+                        }
+                    }
+
+                    if (cleanPath.StartsWith("/models/"))
+                    {
+                        string modelId = Uri.UnescapeDataString(cleanPath.Substring("/models/".Length));
+                        byte[] modelBytes = ResolveModelBytes(modelId);
+                        if (modelBytes != null && modelBytes.Length > 0)
+                        {
+                            SendResponse(ns, "200 OK", "model/gltf-binary", modelBytes);
+                            return;
+                        }
                     }
 
                     if (path.StartsWith("/api/nav?action="))
@@ -318,18 +467,14 @@ namespace Prena.Addin
                         return;
                     }
 
-                    if (path.StartsWith("/scene/"))
+                    if (cleanPath.StartsWith("/scene/"))
                     {
-                        string rest = path.Substring("/scene/".Length);
-                        int q = rest.IndexOf('?');
-                        string id = Uri.UnescapeDataString(q >= 0 ? rest.Substring(0, q) : rest);
-
+                        string id = Uri.UnescapeDataString(cleanPath.Substring("/scene/".Length));
                         PortalHtmlEntry entry = null;
                         lock (_lock)
                         {
                             _store.TryGetValue(id, out entry);
                         }
-
                         if (entry != null)
                         {
                             string html = DecorateHtml(id, entry);
@@ -344,29 +489,33 @@ namespace Prena.Addin
             }
         }
 
-        private static string RewriteThreeJsUrls(string html, bool offlineThreeJs)
+        public static string RewriteOfflineLibUrls(string html, bool interceptCdn, string libPrefix)
         {
-            string res = html.Replace("local://three.min.js", "/libs/three.min.js");
-            if (offlineThreeJs)
+            string res = (html ?? "").Replace("local://model/", "/models/");
+            for (int i = 0; i < OfflineLibNames.Length; i++)
             {
-                string[] cdns = new string[]
+                string name = OfflineLibNames[i];
+                res = res.Replace("local://" + name, libPrefix + name);
+                if (libPrefix != "/libs/")
                 {
-                    "https://cdn.jsdelivr.net/npm/three@0.147.0/build/three.min.js",
-                    "https://cdn.jsdelivr.net/npm/three@0.128.0/build/three.min.js",
-                    "https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js",
-                    "https://unpkg.com/three@0.147.0/build/three.min.js"
-                };
-                for (int i = 0; i < cdns.Length; i++)
-                {
-                    res = res.Replace(cdns[i], "/libs/three.min.js");
+                    res = res.Replace("/libs/" + name, libPrefix + name);
                 }
+            }
+            if (interceptCdn)
+            {
+                res = RxThreeCdn.Replace(res, libPrefix + "three.min.js");
+                res = RxOrbitCdn.Replace(res, libPrefix + "OrbitControls.js");
+                res = RxGltfLoaderCdn.Replace(res, libPrefix + "GLTFLoader.js");
+                res = RxEchartsCdn.Replace(res, libPrefix + "echarts.min.js");
+                res = RxKatexJsCdn.Replace(res, libPrefix + "katex.min.js");
+                res = RxKatexCssCdn.Replace(res, libPrefix + "katex.min.css");
             }
             return res;
         }
 
         private static string DecorateHtml(string id, PortalHtmlEntry entry)
         {
-            string html = RewriteThreeJsUrls(entry.Html ?? "", entry.OfflineThreeJs);
+            string html = RewriteOfflineLibUrls(entry.Html ?? "", entry.OfflineThreeJs, "/libs/");
             if (!entry.ShowToolbar && !entry.ForwardKeys)
             {
                 return html;
@@ -387,25 +536,12 @@ namespace Prena.Addin
                   + "</div>"
                 : "";
 
-            string safeId = id.Replace("\\", "\\\\").Replace("'", "\\'");
+            string safeId = id.Replace("\\", "\\\\").Replace("\"", "\\\"");
+            string keyScript = GetEmbeddedText("key_forward.js");
             string bridge = toolbarHtml
-                + "<script>(function(){"
-                + "var sceneId='" + safeId + "';"
-                + "var forwardKeys=" + (entry.ForwardKeys ? "true" : "false") + ";"
-                + "var isFs=false;"
-                + "var fsBtn=document.getElementById('__prena_fs');"
-                + "var reloadBtn=document.getElementById('__prena_reload');"
-                + "function toggleFs(){isFs=!isFs;if(fsBtn)fsBtn.textContent=isFs?'🗗':'⛶';fetch('/api/fullscreen?id='+encodeURIComponent(sceneId)).catch(function(){});}"
-                + "if(fsBtn)fsBtn.addEventListener('click',toggleFs);"
-                + "if(reloadBtn)reloadBtn.addEventListener('click',function(){location.reload();});"
-                + "if(forwardKeys){window.addEventListener('keydown',function(e){"
-                + "var tag=(e.target&&e.target.tagName)?e.target.tagName.toUpperCase():'';"
-                + "if(tag==='INPUT'||tag==='TEXTAREA'||tag==='SELECT')return;"
-                + "if(e.key==='ArrowRight'||e.key==='PageDown'){e.preventDefault();fetch('/api/nav?action=next').catch(function(){});}"
-                + "else if(e.key==='ArrowLeft'||e.key==='PageUp'){e.preventDefault();fetch('/api/nav?action=prev').catch(function(){});}"
-                + "else if(e.key==='Escape'){e.preventDefault();if(isFs){toggleFs();}else{fetch('/api/nav?action=exit').catch(function(){});}}"
-                + "},true);}"
-                + "})();</script>";
+                + "<script>window.__PRENA_OVERLAY__={sceneId:\"" + safeId + "\",forwardKeys:"
+                + (entry.ForwardKeys ? "true" : "false") + "};</script>"
+                + "<script>" + keyScript + "</script>";
 
             int bodyIdx = html.LastIndexOf("</body>", StringComparison.OrdinalIgnoreCase);
             if (bodyIdx >= 0)

@@ -6,7 +6,11 @@ $InstallerDir = Join-Path $Root "installer"
 $LibDir = Join-Path $Root "lib"
 $DistDir = Join-Path $Root "dist"
 $RepoRoot = Split-Path (Split-Path $Root -Parent) -Parent
-$ThreeJs = Join-Path $RepoRoot "client\src-tauri\resources\three.min.js"
+
+$SharedLibs = Join-Path $RepoRoot "shared\offline-libs"
+$TemplatesJson = Join-Path $RepoRoot "shared\templates\builtins.json"
+$KeyForwardJs = Join-Path $RepoRoot "shared\scripts\key_forward.js"
+$StudioHtml = Join-Path $RepoRoot "studio-ui\dist\index.html"
 $LogoPng = Join-Path $RepoRoot "assets\prena-logo.png"
 $AppIco = Join-Path $RepoRoot "assets\prena-icon.ico"
 $ReleasesDir = Join-Path $RepoRoot "releases"
@@ -22,8 +26,16 @@ if (-not (Test-Path $Csc)) {
 if (-not (Test-Path (Join-Path $LibDir "Microsoft.Web.WebView2.Core.dll"))) {
     throw "缺少 WebView2 SDK 文件，请先准备 lib 目录"
 }
-if (-not (Test-Path $ThreeJs)) {
-    throw "未找到离线 three.min.js: $ThreeJs"
+if (-not (Test-Path $StudioHtml)) {
+    throw "未找到统一前端构建产物: $StudioHtml，请先在 studio-ui 中执行 npm run build"
+}
+
+$RequiredLibs = @("three.min.js", "OrbitControls.js", "GLTFLoader.js", "echarts.min.js", "katex.min.js", "katex.min.css")
+foreach ($lib in $RequiredLibs) {
+    $p = Join-Path $SharedLibs $lib
+    if (-not (Test-Path $p)) {
+        throw "缺少离线教学库: $p"
+    }
 }
 
 New-Item -ItemType Directory -Force -Path "$DistDir\x86","$DistDir\x64",$ReleasesDir | Out-Null
@@ -32,14 +44,23 @@ New-Item -ItemType Directory -Force -Path "$DistDir\x86","$DistDir\x64",$Release
 $OutDll = Join-Path $DistDir "PrenaAddin.dll"
 $Sources = Get-ChildItem -Path $SrcDir -Filter "*.cs" | ForEach-Object { $_.FullName }
 
+$ResourceArgs = @(
+    "/resource:$StudioHtml,studio-app.html",
+    "/resource:$TemplatesJson,templates.json",
+    "/resource:$KeyForwardJs,key_forward.js",
+    "/resource:$LogoPng,prena-logo.png"
+)
+foreach ($lib in $RequiredLibs) {
+    $ResourceArgs += "/resource:$(Join-Path $SharedLibs $lib),$lib"
+}
+
 $DllArgs = @(
     "/nologo",
     "/target:library",
     "/platform:anycpu",
     "/optimize+",
-    "/out:$OutDll",
-    "/resource:$ThreeJs,three.min.js",
-    "/resource:$LogoPng,prena-logo.png",
+    "/out:$OutDll"
+) + $ResourceArgs + @(
     "/reference:System.dll",
     "/reference:System.Core.dll",
     "/reference:System.Drawing.dll",

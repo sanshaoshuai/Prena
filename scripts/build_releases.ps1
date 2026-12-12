@@ -1,5 +1,5 @@
 ﻿param(
-    [ValidateSet("All", "Plugin", "Client", "ClientInstaller")]
+    [ValidateSet("All", "Ui", "Plugin", "Client", "ClientInstaller")]
     [string]$Target = "All"
 )
 
@@ -9,14 +9,27 @@ $RepoRoot = Split-Path $PSScriptRoot -Parent
 $ReleasesDir = Join-Path $RepoRoot "releases"
 New-Item -ItemType Directory -Force -Path $ReleasesDir | Out-Null
 
+# 0. Build unified studio-ui single-file frontend whenever needed
+if ($Target -eq "All" -or $Target -eq "Ui" -or $Target -eq "Plugin" -or $Target -eq "Client" -or $Target -eq "ClientInstaller") {
+    Write-Host "=== 构建统一前端「studio-ui」单文件产物 ===" -ForegroundColor Cyan
+    Push-Location (Join-Path $RepoRoot "studio-ui")
+    try {
+        npm run build
+        if ($LASTEXITCODE -ne 0) { throw "studio-ui 构建失败" }
+    } finally {
+        Pop-Location
+    }
+}
+
 if ($Target -eq "All" -or $Target -eq "Plugin") {
     Write-Host "=== 构建「轻呈PPT插件」并同步到 releases/ ===" -ForegroundColor Cyan
+    Stop-Process -Name "轻呈PPT插件安装程序" -Force -ErrorAction SilentlyContinue
     & (Join-Path $RepoRoot "plugin\addin-win\build.ps1")
 }
 
 if ($Target -eq "All" -or $Target -eq "Client") {
     Write-Host "=== 构建「轻呈客户端」并同步到 releases/ ===" -ForegroundColor Cyan
-    Stop-Process -Name "prena-client" -Force -ErrorAction SilentlyContinue
+    Stop-Process -Name "prena-client","轻呈客户端" -Force -ErrorAction SilentlyContinue
     Push-Location (Join-Path $RepoRoot "client")
     try {
         npx tauri build --no-bundle
@@ -30,7 +43,7 @@ if ($Target -eq "All" -or $Target -eq "Client") {
 
 if ($Target -eq "ClientInstaller") {
     Write-Host "=== 构建「轻呈客户端」安装包并同步到 releases/ ===" -ForegroundColor Cyan
-    Stop-Process -Name "prena-client" -Force -ErrorAction SilentlyContinue
+    Stop-Process -Name "prena-client","轻呈客户端" -Force -ErrorAction SilentlyContinue
     Push-Location (Join-Path $RepoRoot "client")
     try {
         npx tauri build
